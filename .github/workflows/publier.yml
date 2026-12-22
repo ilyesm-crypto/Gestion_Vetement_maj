@@ -1,0 +1,89 @@
+# Bouton « Publier une mise à jour » : onglet Actions › Publier une mise à jour › Run workflow.
+#
+# Fabrique l’installateur à partir de la branche main du dépôt privé, le signe, le contrôle, puis le met
+# dans « Releases ». Les magasins voient la nouvelle version dans les heures qui suivent.
+#
+# Secrets de ce dépôt (Settings › Secrets and variables › Actions) :
+#   JETON_CODE         jeton GitHub qui lit seulement le dépôt privé (Contents : Read-only)
+#   CLE_MAJ            contenu du fichier de la clé privée des mises à jour
+#   MOT_DE_PASSE_MAJ   son mot de passe
+#
+# Dépôt public : ce journal est lisible par tout le monde. Ne rien y afficher du code.
+name: Publier une mise à jour
+
+on:
+  workflow_dispatch:
+    inputs:
+      nouveautes:
+        description: 'Nouveautés, séparées par ;  (ex. : Nouveau ticket ; Correction de la remise)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publier
+
+jobs:
+  publier:
+    name: Fabriquer, signer, publier
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Secrets
+        env:
+          JETON_CODE: ${{ secrets.JETON_CODE }}
+          CLE_MAJ: ${{ secrets.CLE_MAJ }}
+          MOT_DE_PASSE_MAJ: ${{ secrets.MOT_DE_PASSE_MAJ }}
+        run: |
+          for nom in JETON_CODE CLE_MAJ MOT_DE_PASSE_MAJ; do
+            [ -n "${!nom}" ] || { echo "::error::Le secret $nom manque : Settings › Secrets and variables › Actions."; manque=1; }
+          done
+          exit ${manque:-0}
+
+      - name: Code de l’application
+        uses: actions/checkout@v6
+        with:
+          repository: ilyesm-crypto/Gestion_vetement_pr-_a_port-
+          ref: main
+          token: ${{ secrets.JETON_CODE }}
+          path: code
+          persist-credentials: false
+
+      - name: Version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./code/package.json').version")
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::La version $version est déjà publiée. Il faut d’abord un nouveau numéro de version dans le code."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "Version $version"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Fabriquer et signer
+        env:
+          NOUVEAUTES: ${{ inputs.nouveautes }}
+          CLE_MAJ: ${{ secrets.CLE_MAJ }}
+          MOT_DE_PASSE_MAJ: ${{ secrets.MOT_DE_PASSE_MAJ }}
+        run: |
+          npm install --global --silent pnpm@10.28.0
+          node code/scripts/publier.mjs
+
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd code/publication
+          gh release create "v$VERSION" *.exe *.zip version.json --repo "$GITHUB_REPOSITORY" --title "Version $VERSION" --notes-file nouveautes.md --latest
+          cat nouveautes.md >> "$GITHUB_STEP_SUMMARY"
